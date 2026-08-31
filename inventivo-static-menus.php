@@ -1,15 +1,16 @@
 <?php /*
 Contributors: inventivogermany
 Plugin Name:  Static Menus | inventivo
-Plugin URI:   https://www.inventivo.de/wordpress-agentur/wordpress-plugins
+Plugin URI:   https://www.inventivo.de/webseiten/wordpress-plugins
 Description:  Save WordPress menus as static files for faster page loading times
-Version:      0.0.4
+Version:      1.0.0
 Author:       Nils Harder
 Author URI:   https://www.inventivo.de
 Tags: static menus, page speed
-Requires at least: 3.0
-Tested up to: 5.2.2
-Stable tag: 0.0.4
+Requires at least: 5.0
+Requires PHP: 7.4
+Tested up to: 7.1
+Stable tag: 1.0.0
 Text Domain: inventivo-static-menus
 Domain Path: /languages
 License:      GPL2
@@ -36,65 +37,153 @@ if (!defined('ABSPATH') ) {
 
 class InventivoStaticMenus
 {
+    /**
+     * Fehler, die beim letzten Schreiblauf aufgetreten sind.
+     *
+     * @var array
+     */
+    private $errors = array();
 
     public function __construct()
     {
-        add_action('wp_update_nav_menu', array($this,'inv_staticnav'));
+        add_action('wp_update_nav_menu', array($this, 'inv_staticnav'));
+        add_action('admin_notices', array($this, 'show_write_errors'));
     }
 
+    /**
+     * Zielverzeichnis der statischen Menuedateien.
+     *
+     * Liegt innerhalb von wp-content/uploads, weil DOCUMENT_ROOT je nach
+     * Serverkonfiguration ausserhalb der Installation liegen oder nicht
+     * beschreibbar sein kann.
+     */
+    public function get_target_dir()
+    {
+        $uploads = wp_upload_dir();
+
+        if (!empty($uploads['error'])) {
+            return false;
+        }
+
+        return trailingslashit($uploads['basedir']) . 'inventivo-static-menus';
+    }
+
+    /**
+     * Sprachkuerzel fuer den Dateinamen.
+     *
+     * ICL_LANGUAGE_CODE stammt von WPML und ist ohne WPML nicht definiert.
+     * Seit PHP 8 ist der Zugriff auf eine undefinierte Konstante ein Fatal
+     * Error, deshalb wird sie hier geprueft.
+     */
+    public function get_language_code()
+    {
+        if (defined('ICL_LANGUAGE_CODE')) {
+            return (string) ICL_LANGUAGE_CODE;
+        }
+
+        return '';
+    }
 
     public function inv_staticnav()
     {
-        // Get registered menus
-        $menus = get_registered_nav_menus();
-        $files = array();
+        $dir = $this->get_target_dir();
 
-        // Set files to output static nav menus
-        foreach ($menus as $location => $description ) {
-            $files[] = $_SERVER['DOCUMENT_ROOT'].'/static/'.$location.ICL_LANGUAGE_CODE.'.html';
+        if (false === $dir) {
+            $this->errors[] = __('The upload directory is not available.', 'inventivo-static-menus');
+            $this->store_errors();
+            return;
         }
 
-        // Get menu html code
-        foreach($files as $file):
-            $menuid = explode('/', $file);
-            $menuid = str_replace(ICL_LANGUAGE_CODE.'.html', '', end($menuid));
+        $this->errors = array();
 
-            // echo Nav menu to buffer
+        $menus = get_registered_nav_menus();
+        $lang  = $this->get_language_code();
+
+        foreach ($menus as $location => $description) {
+            $file = trailingslashit($dir) . sanitize_file_name($location . $lang) . '.html';
+
             ob_start();
+            wp_nav_menu(array('theme_location' => $location, 'menu_class' => 'nav-menu'));
+            $output = ob_get_clean();
 
-            /*if($menuid == 'main'):
-				if( function_exists( 'uberMenu_direct' ) ):
-					uberMenu_direct( $menuid );
-				endif;
-			else:*/
-            wp_nav_menu(array( 'theme_location' => $menuid, 'menu_class' => 'nav-menu' ));
-            //endif;
+            $this->file_force_contents($file, $output);
+        }
 
-            // set variable $output to buffer
-            $output = ob_get_contents();
-
-            // end buffering
-            ob_end_clean();
-
-            // write $output to file
-            inventivoStaticMenus::file_force_contents($file, $output);
-        endforeach;
+        $this->store_errors();
     }
 
-    // Create directory if it doesn't exist.
-    public function file_force_contents($dir, $contents)
+    /**
+     * Schreibt eine Datei und legt das Verzeichnis bei Bedarf an.
+     *
+     * Rueckgabewerte von mkdir und file_put_contents werden geprueft, damit ein
+     * Fehlschlag nicht unbemerkt bleibt.
+     */
+    public function file_force_contents($file, $contents)
     {
-        $parts = explode('/', $dir);
-        $file = array_pop($parts);
-        $root = array_shift($parts);
-        $dir = $root;
-        foreach ($parts as $part) {
-            if (!is_dir($dir .= "/$part")) {
-                mkdir($dir);
-            }
+        $dir = dirname($file);
+
+        if (!is_dir($dir) && !wp_mkdir_p($dir)) {
+            $this->errors[] = sprintf(
+                /* translators: %s: directory path */
+                __('The directory %s could not be created.', 'inventivo-static-menus'),
+                $dir
+            );
+            return false;
         }
 
-        file_put_contents("$dir/$file", $contents);
+        if (!is_writable($dir)) {
+            $this->errors[] = sprintf(
+                /* translators: %s: directory path */
+                __('The directory %s is not writable.', 'inventivo-static-menus'),
+                $dir
+            );
+            return false;
+        }
+
+        if (false === file_put_contents($file, $contents)) {
+            $this->errors[] = sprintf(
+                /* translators: %s: file path */
+                __('The file %s could not be written.', 'inventivo-static-menus'),
+                $file
+            );
+            return false;
+        }
+
+        return true;
+    }
+
+    private function store_errors()
+    {
+        if (empty($this->errors)) {
+            delete_transient('inventivo_static_menus_errors');
+            return;
+        }
+
+        set_transient('inventivo_static_menus_errors', $this->errors, 5 * MINUTE_IN_SECONDS);
+    }
+
+    /**
+     * Meldet Schreibfehler im Backend, statt sie stillschweigend zu verschlucken.
+     */
+    public function show_write_errors()
+    {
+        if (!current_user_can('edit_theme_options')) {
+            return;
+        }
+
+        $errors = get_transient('inventivo_static_menus_errors');
+
+        if (empty($errors) || !is_array($errors)) {
+            return;
+        }
+
+        echo '<div class="notice notice-error"><p><strong>Static Menus | inventivo</strong></p><ul>';
+        foreach ($errors as $error) {
+            echo '<li>' . esc_html($error) . '</li>';
+        }
+        echo '</ul></div>';
+
+        delete_transient('inventivo_static_menus_errors');
     }
 }
 
