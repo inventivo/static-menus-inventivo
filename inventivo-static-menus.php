@@ -3,13 +3,13 @@ Contributors: inventivogermany
 Plugin Name:  Static Menus | inventivo
 Plugin URI:   https://www.inventivo.de/webseiten/wordpress-plugins
 Description:  Save WordPress menus as static files for faster page loading times
-Version:      1.0.0
+Version:      1.0.1
 Author:       Nils Harder
 Author URI:   https://www.inventivo.de
 Tags: static menus, page speed
 Requires at least: 5.0
 Requires PHP: 7.4
-Stable tag: 1.0.0
+Stable tag: 1.0.1
 Text Domain: inventivo-static-menus
 Domain Path: /languages
 License:      GPL2
@@ -36,6 +36,15 @@ if (!defined('ABSPATH') ) {
 
 class InventivoStaticMenus
 {
+    const VERSION = '1.0.1';
+
+    /**
+     * True, sobald die Dateien in diesem Aufruf neu geschrieben werden sollen.
+     *
+     * @var bool
+     */
+    private $outdated = false;
+
     /**
      * Fehler, die beim letzten Schreiblauf aufgetreten sind.
      *
@@ -45,8 +54,105 @@ class InventivoStaticMenus
 
     public function __construct()
     {
-        add_action('wp_update_nav_menu', array($this, 'inv_staticnav'));
+        // Hier wird nur vorgemerkt und einmal am Ende geschrieben. So sind alle
+        // Menüpunkte gespeichert, auch bei REST-API und WP-CLI.
+        add_action('wp_update_nav_menu', array($this, 'mark_outdated'));
+        add_action('wp_delete_nav_menu', array($this, 'mark_outdated'));
+        add_action('save_post', array($this, 'check_saved_post'));
+        add_action('delete_post', array($this, 'check_deleted_post'));
+        add_action('add_option_theme_mods_' . get_stylesheet(), array($this, 'mark_outdated'));
+        add_action('update_option_theme_mods_' . get_stylesheet(), array($this, 'check_locations'), 10, 2);
+        add_action('admin_init', array($this, 'check_version'));
+        add_action('inventivo_static_menus_write', array($this, 'mark_outdated'));
+        add_action('shutdown', array($this, 'write_outdated'));
         add_action('admin_notices', array($this, 'show_write_errors'));
+    }
+
+    public function mark_outdated()
+    {
+        $this->outdated = true;
+    }
+
+    /**
+     * Menüpunkte und Beiträge, auf die ein Menü verweist. Deckt auch den
+     * Papierkorb und das Wiederherstellen ab.
+     */
+    public function check_saved_post($post_id)
+    {
+        if ($this->outdated || wp_is_post_revision($post_id)) {
+            return;
+        }
+
+        if ('nav_menu_item' === get_post_type($post_id) || wp_get_associated_nav_menu_items($post_id)) {
+            $this->mark_outdated();
+        }
+    }
+
+    /**
+     * WordPress löscht beim endgültigen Löschen eines Beitrags auch dessen
+     * Menüpunkte, deshalb genügt hier der Menüpunkt.
+     */
+    public function check_deleted_post($post_id)
+    {
+        if ('nav_menu_item' === get_post_type($post_id)) {
+            $this->mark_outdated();
+        }
+    }
+
+    public function check_locations($old, $new)
+    {
+        $old = isset($old['nav_menu_locations']) ? $old['nav_menu_locations'] : array();
+        $new = isset($new['nav_menu_locations']) ? $new['nav_menu_locations'] : array();
+
+        if ($old != $new) {
+            $this->mark_outdated();
+        }
+    }
+
+    /**
+     * Schreibt die Dateien nach einem Plugin-Update einmal neu.
+     */
+    public function check_version()
+    {
+        if (wp_doing_ajax() || self::VERSION === get_option('inventivo_static_menus_version')) {
+            return;
+        }
+
+        update_option('inventivo_static_menus_version', self::VERSION);
+        $this->mark_outdated();
+    }
+
+    public function write_outdated()
+    {
+        if (!$this->outdated) {
+            return;
+        }
+
+        $this->outdated = false;
+
+        // Auf einer Besucherseite trüge das Menü deren Zustand, etwa
+        // current-menu-item. Dann schreibt der nächste Cron-Lauf.
+        $is_rest = defined('REST_REQUEST') && REST_REQUEST;
+        $is_cli  = defined('WP_CLI') && WP_CLI;
+
+        if (!is_admin() && !wp_doing_cron() && !$is_rest && !$is_cli) {
+            wp_schedule_single_event(time(), 'inventivo_static_menus_write');
+            return;
+        }
+
+        $this->inv_staticnav();
+    }
+
+    /**
+     * Entfernt Punkte, deren Ziel fehlt oder im Papierkorb liegt.
+     *
+     * WordPress macht das nur außerhalb des Admin-Bereichs selbst.
+     */
+    public function remove_invalid_items($items)
+    {
+        return array_filter($items, function ($item) {
+            return empty($item->_invalid);
+        });
     }
 
     /**
@@ -98,6 +204,8 @@ class InventivoStaticMenus
         $menus = get_registered_nav_menus();
         $lang  = $this->get_language_code();
 
+        add_filter('wp_get_nav_menu_items', array($this, 'remove_invalid_items'));
+
         foreach ($menus as $location => $description) {
             $file = trailingslashit($dir) . sanitize_file_name($location . $lang) . '.html';
 
@@ -107,6 +215,8 @@ class InventivoStaticMenus
 
             $this->file_force_contents($file, $output);
         }
+
+        remove_filter('wp_get_nav_menu_items', array($this, 'remove_invalid_items'));
 
         $this->store_errors();
     }
@@ -166,6 +276,9 @@ class InventivoStaticMenus
      */
     public function show_write_errors()
     {
+        // Vorher schreiben, damit ein Fehler sofort nach dem Speichern erscheint.
+        $this->write_outdated();
+
         if (!current_user_can('edit_theme_options')) {
             return;
         }
@@ -186,6 +299,5 @@ class InventivoStaticMenus
     }
 }
 
-if (is_admin()) {
-    $inventivoStaticMenus = new InventivoStaticMenus();
-}
+// Nicht nur im Admin-Bereich, denn auch REST-API und WP-CLI können Menüs ändern.
+$inventivoStaticMenus = new InventivoStaticMenus();
